@@ -18,6 +18,12 @@ and modified:
   layouts/bots.json          from layouts/main.json (v0.1.17)
                              change: adds the Bots block and swaps in the mods above
 
+Some behavior is reimplemented after Orca (https://github.com/stablyai/orca,
+commit ca70120e), Copyright (c) 2026 Lovecast Inc., licensed under the MIT License:
+the room mention rules, sidebar sort, search, row line and short ages, and the chat's
+follow-at-end scrolling, turn clock, empty state and composer keys. No Orca file is
+copied; code comments name the Orca source each part follows.
+
 The lamb icon (mods/bots/lamb.svg, lamb.png) is original artwork and does not
 use the Herdr logo. "Herdr" is a name of its respective owners and is used here
 only to describe compatibility.

@@ -7,6 +7,7 @@ import { props, agents, terminals, run, theme, exec, home, checking, shared, clo
 
 const LAMB = "mods/bots/lamb.png";
 const COLUMN = 720;
+const EVERYONE = "everyone"; // mention button id; mentionsIn (bots mod) expands @everyone from the owner
 const ROUNDS = 3; // same as the relay (bots mod): bot rounds per human message
 async function botsdb(...args) {
   const r = await exec(`${home()}/.herdr-bots/bin/botsdb`, args);
@@ -54,7 +55,17 @@ export default class BotRoom extends View {
     this.scrollTo = null;
     this.input = TextareaState.new({ placeholder: tr("메시지 · @이름으로 봇 지정 (지정 없으면 방장에게)", "Message · @name picks a bot (otherwise the room host)") });
     this.input.set_auto_grow(2, 8);
+    this.draftKey = `bot-group:${this.room}`;
+    try { const saved = localStorage.getItem(this.draftKey); if (saved) this.input.set_value(JSON.parse(saved)); } catch {}
+    this.input.on("change", () => {
+      try {
+        const content = this.input.content();
+        if (content.text) localStorage.setItem(this.draftKey, JSON.stringify(content)); else localStorage.removeItem(this.draftKey);
+      } catch {}
+    });
     this.input.on("submit", (e, cx) => { if (!e.shift) this.send(cx); });
+    this.loaded = false;    // the first read has finished
+    this.loadError = "";
     if (checking()) return;
     cx.spawn(async (cx) => { await this.load(); this.scrollTo = "end"; cx.notify(); });
     // Room history is in ~/.herdr-bots/bots.db; read new events as soon as that folder changes.
@@ -79,7 +90,22 @@ export default class BotRoom extends View {
     }));
   }
 
+  // A failed read shows a line in the room and is tried again by the next folder change or timer tick.
   async load() {
+    try {
+      const changed = await this.read();
+      const recovered = this.loadError !== "";
+      this.loadError = "";
+      return changed || recovered;
+    } catch (error) {
+      this.loadError = String(error.message ?? error).split("\n")[0];
+      return true;
+    } finally {
+      this.loaded = true;
+    }
+  }
+
+  async read() {
     this.loadedAt = Date.now();
     const read = await botsdb("room-read", this.room, String(this.seq));
     const meta = read.meta;
@@ -93,7 +119,7 @@ export default class BotRoom extends View {
     if (events.length) {
       this.seq = events.at(-1).seq;
       this.written = [...this.written, ...events];
-      this.scrollTo = "end";
+      if (this.nearEnd()) this.scrollTo = "end";
     }
     const ids = new Set(this.written.map((e) => e.id));
     this.optimistic = this.optimistic.filter((e) => !ids.has(e.id));
@@ -101,6 +127,12 @@ export default class BotRoom extends View {
     // An expanded window means everything so far has been read.
     if (this.seq && !props()?.minimized) botsdb("room-mark-read", this.room, String(this.seq)).catch(() => {});
     return true;
+  }
+
+  // At the end, or within 48 px of it. Sizes are all zero before the first layout, which counts as the end.
+  nearEnd() {
+    const viewport = this.scroll.viewport_size().height;
+    return viewport === 0 || this.scroll.offset().y + viewport >= this.scroll.content_size().height - 48;
   }
 
   roomTitle() {
@@ -163,8 +195,10 @@ export default class BotRoom extends View {
   send(cx) {
     const text = this.plainText().trim();
     if (!text) return;
+    if (text.startsWith("/")) { this.error = tr("명령은 각 봇의 기본 세션에서 쓰세요.", "Use each bot’s native session for commands."); cx.notify(); return; }
     if (this.meta.members.length === 0) { this.error = tr("먼저 「+ 봇 추가」로 봇을 넣어 주세요.", "Add a bot first with “+ Add bot”."); cx.notify(); return; }
     this.input.set_value("");
+    try { localStorage.removeItem(this.draftKey); } catch {}
     this.error = "";
     const event = { t: "msg", id: newId(), from: "owner", text, hop: 0, at: new Date().toISOString() };
     this.optimistic.push(event);
@@ -264,7 +298,7 @@ export default class BotRoom extends View {
     const end = this.input.content().text.length;
     this.input.set_selected_range({ start: end, end });
     if (end > 0 && !/\s$/.test(this.input.content().text)) this.input.replace(" ");
-    const name = `@${this.title(bot)}`;
+    const name = bot === EVERYONE ? "@everyone" : `@${this.title(bot)}`;
     this.input.replace_with_token({ id: `mention:${bot}:${Date.now()}`, text: name, label: name });
     this.input.replace(" ");
     this.input.focus();
@@ -319,10 +353,10 @@ export default class BotRoom extends View {
         .when(Boolean(m.needs), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(tr("확인이 필요해요 — 이 방에 답해 주세요", "Needs you — reply in this room")))));
   }
 
-  // One line for a bot calling another bot: "Reviewer -> Deployer · 2/3" (rounds)
+  // One line for a bot calling another bot: "Reviewer asked Deployer · 2/3" (rounds)
   handoffRow(send, from, t) {
     return h_flex().w_full().justify_center().child(div().px(12).py(2).rounded(999).border_1().border_color(t.border)
-      .text_size(11.5).text_color(t.muted).child(tr(`${this.title(from)} → ${this.title(send.bot)} 전달 · ${send.hop}/${ROUNDS}`, `${this.title(from)} → ${this.title(send.bot)} · round ${send.hop}/${ROUNDS}`)));
+      .text_size(11.5).text_color(t.muted).child(tr(`${this.title(from)}이(가) ${this.title(send.bot)}에게 요청 · ${send.hop}/${ROUNDS}`, `${this.title(from)} asked ${this.title(send.bot)} · ${send.hop}/${ROUNDS}`)));
   }
 
   // Stop: record it so the relay does not continue earlier requests, and stop working members' sessions for this room.
@@ -334,6 +368,19 @@ export default class BotRoom extends View {
     }
     await this.load();
     cx.notify();
+  }
+
+  // Interrupts only this bot's session for the room; the relay still collects whatever it had written.
+  async stopBot(bot, cx) {
+    const terminal = botTerminal(bot);
+    if (terminal) await exec("hc", ["interrupt", terminal.address]).catch(() => {});
+    cx.notify();
+  }
+
+  stopButton(bot, t) {
+    return div().id(`stop-${bot}`).flex_none().px(6).rounded(6).text_size(12).text_color(t.blocked).cursor_pointer()
+      .hover((s) => s.bg(t.hover)).tooltip(tr(`${this.title(bot)} 정지`, `Stop ${this.title(bot)}`))
+      .on_click((_e, cx) => cx.spawn(async (cx) => { await this.stopBot(bot, cx); })).child("■");
   }
 
   async continueRoot(root, cx) {
@@ -363,12 +410,14 @@ export default class BotRoom extends View {
         rows.push(h_flex().w_full().px(14).py(10).gap(10).items_center().rounded(12).bg(t.blocked + "10").border_1().border_color(t.blocked + "40")
           .child(div().size(8).rounded(4).flex_none().bg(color))
           .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(tr(`${this.title(bot)} 이(가) 확인을 기다립니다`, `${this.title(bot)} is waiting for you`)))
+          .child(this.stopButton(bot, t))
           .child(div().id(`peek-${bot}`).flex_none().px(10).py(4).rounded(8).bg(t.solid).text_color(t.solid_foreground).text_size(12).cursor_pointer()
             .on_click(() => terminal && run("terminal.peek", { terminal: terminal.address })).child(tr("터미널에서 답하기", "Answer in terminal"))));
       } else if (status === "working" && open.has(bot)) {
         rows.push(h_flex().gap(8).items_center().text_size(12.5).text_color(t.muted)
           .child(div().size(7).rounded(4).flex_none().bg(color))
-          .child(tr(`${this.title(bot)} 작업 중`, `${this.title(bot)} is working`)));
+          .child(tr(`${this.title(bot)} 작업 중`, `${this.title(bot)} is working`))
+          .child(this.stopButton(bot, t)));
       }
     }
     for (const pause of this.pausedRoots()) {
@@ -398,9 +447,16 @@ export default class BotRoom extends View {
       // Relaying a human message needs no line; only a bot calling a bot is shown.
       if (e.t === "send" && msgs.get(e.id)?.from && msgs.get(e.id).from !== "owner") items.push(line(this.handoffRow(e, msgs.get(e.id).from, t), 2, 2));
     }
-    if (items.length === 0) items.push(line(div().text_color(t.dim).child(this.meta.members.length ? tr("첫 메시지를 보내 보세요. @이름으로 봇을 고를 수 있습니다.", "Send the first message. @name picks a bot.") : tr("「+ 봇 추가」로 이 방에 봇을 넣으세요. 처음 넣은 봇이 방장입니다.", "Add bots with “+ Add bot”. The first one becomes the host."))));
+    if (this.loadError) items.push(line(div().text_size(12.5).text_color(t.blocked).child(tr(`방을 읽지 못했습니다 (${this.loadError}). 다시 시도합니다.`, `Couldn’t read this group (${this.loadError}). Retrying.`))));
+    else if (!this.loaded) items.push(line(div().text_color(t.dim).child(tr("그룹 불러오는 중…", "Loading group…"))));
+    else if (items.length === 0) items.push(line(div().text_color(t.dim).child(this.meta.members.length ? tr("첫 메시지를 보내 보세요. @이름으로 봇을 고를 수 있습니다.", "Send the first message. @name picks a bot.") : tr("「+ 봇 추가」로 이 방에 봇을 넣으세요. 처음 넣은 봇이 방장입니다.", "Add bots with “+ Add bot”. The first one becomes the host."))));
     const children = [line(div(), 12, 0), ...items, ...this.statusRows(t).map((row) => line(row, 4, 4)), line(div(), 0, 12)];
     if (this.scrollTo) { this.scroll.scroll_to_item(children.length - 1); this.scrollTo = null; }
+
+    const states = this.meta.members.map((b) => botStatus(b));
+    const needs = states.filter((s) => s === "blocked").length;
+    const working = states.filter((s) => s === "working").length;
+    const summary = [needs && tr(`${needs}명 확인 필요`, `${needs} need you`), working && tr(`${working}명 작업 중`, `${working} working`)].filter(Boolean).join(" · ");
 
     const colors = shared("bots.colors") ?? {};
     const allBots = Object.keys(colors);
@@ -408,9 +464,11 @@ export default class BotRoom extends View {
 
     return v_flex().size_full().min_h(0).bg(t.background).text_size(14)
       .child(h_flex().h(52).cursor_grab().flex_none().px(minimized ? 14 : 18).gap(10).items_center().border_b_1().border_color(t.border)
-        .when(!this.editingTitle, (el) => el.child(div().id("room-title").min_w(0).truncate().font_semibold().cursor_pointer()
-          .text_color(this.meta.title ? t.foreground : t.muted).tooltip(tr("눌러서 이름 바꾸기", "Click to rename"))
-          .on_mouse_down("left", keep).on_click((_e, cx) => this.startRename(cx)).child(this.roomTitle())))
+        .when(!this.editingTitle, (el) => el.child(v_flex().min_w(0)
+          .child(div().id("room-title").min_w(0).truncate().font_semibold().cursor_pointer()
+            .text_color(this.meta.title ? t.foreground : t.muted).tooltip(tr("눌러서 이름 바꾸기", "Click to rename"))
+            .on_mouse_down("left", keep).on_click((_e, cx) => this.startRename(cx)).child(this.roomTitle()))
+          .when(Boolean(summary), (e) => e.child(div().min_w(0).truncate().text_size(11).text_color(t.muted).child(summary)))))
         .when(this.editingTitle, (el) => el.child(div().w(200).on_mouse_down("left", keep)
           .on_key_down((e, cx) => { if (e.key === "escape") { this.editingTitle = false; cx.stop_propagation(); cx.notify(); } })
           .child(Input.new(this.titleInput).h(28).px(8).items_center().rounded(6).border(1).border_color(t.accent).bg(t.background).text_color(t.foreground))))
@@ -434,8 +492,12 @@ export default class BotRoom extends View {
         .children(addable.map((bot) => h_flex().id(`add-${bot}`).gap(6).px(10).py(4).rounded(999).border_1().border_color(colors[bot]).cursor_pointer()
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => cx.spawn(async (cx) => { await this.addMember(bot, cx); }))
           .child(div().size(8).rounded(4).bg(colors[bot])).child(div().text_size(12.5).text_color(t.foreground).child(this.title(bot)))))))
-      .when(!minimized, (el) => el.child(v_flex().id("room-chat").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).on_mouse_down("left", keep)
-        .children(children)))
+      .when(!minimized, (el) => el.child(v_flex().relative().flex_1().min_h(0)
+        .child(v_flex().id("room-chat").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).on_mouse_down("left", keep)
+          .on_scroll_wheel((_e, cx) => cx.notify()).children(children))
+        .when(!this.nearEnd(), (e) => e.child(h_flex().absolute().bottom(10).left_0().right_0().justify_center()
+          .child(div().id("jump-latest").px(12).py(4).rounded(999).border_1().border_color(t.border).bg(t.surface).text_size(12).text_color(t.foreground)
+            .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.scrollTo = "end"; cx.notify(); }).child(tr("최신으로 ↓", "Jump to latest ↓")))))))
       .when(!minimized, (el) => el.child(h_flex().flex_none().w_full().justify_center().px(20).pb(16).pt(6).on_mouse_down("left", keep)
         .child(v_flex().w_full().max_w(COLUMN).gap(6)
           .when(Boolean(this.error), (e) => e.child(div().text_size(11.5).text_color(t.blocked).child(this.error)))
@@ -444,6 +506,8 @@ export default class BotRoom extends View {
             .child(h_flex().items_center().gap(6)
               .children(this.meta.members.map((bot) => div().id(`mention-${bot}`).px(8).py(1).rounded(999).border_1().border_color(colors[bot] ?? t.accent)
                 .text_size(12).text_color(colors[bot] ?? t.accent).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(() => this.insertMention(bot)).child(`@${this.title(bot)}`)))
+              .when(this.meta.members.length > 0, (e) => e.child(div().id("mention-everyone").px(8).py(1).rounded(999).border_1().border_color(t.border)
+                .text_size(12).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(() => this.insertMention(EVERYONE)).child("@everyone")))
               .child(div().flex_1())
               .child(div().id("send").size(32).rounded(16).flex_none().flex().items_center().justify_center().cursor_pointer()
                 .bg(t.solid).text_color(t.solid_foreground).on_click((_e, cx) => this.send(cx)).child("↑")))))));

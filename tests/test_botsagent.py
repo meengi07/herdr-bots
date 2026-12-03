@@ -85,4 +85,11 @@ assert agent.user_entry("u", '\n\n<pasted_content id="5">\n[room: r · m9]\nhi\n
 assert P["codex"].argv("gpt-x", "low", "abc", False)[:2] == ["codex", "resume"] and P["codex"].argv("gpt-x", "low", None, True)[0] == "codex"
 assert P["claude"].argv("m", "low", "id", True)[-2:] == ["--session-id", "id"]
 assert "--model" not in P["pi"].argv("default", "default", None, False)
+path = write([
+    {"type": "user", "uuid": "u", "timestamp": ts, "message": {"content": "hi"}},
+    {"type": "assistant", "uuid": "a", "timestamp": ts, "message": {"content": [{"type": "text", "text": "**Done** `x`\n- item two\n\n> quote"}]}},
+    {"type": "user", "uuid": "u2", "timestamp": ts, "message": {"content": "thanks"}}])
+last = agent.last_assistant(P["claude"], path)
+assert last["at"] == 1795600800000 and agent.activity_line(last["text"] + " [a](http://x/y)") == "Done x item two quote a", last
+assert agent.last_assistant(P["claude"], write([{"type": "user", "uuid": "u", "timestamp": ts, "message": {"content": "hi"}}])) is None
 print("all ok")

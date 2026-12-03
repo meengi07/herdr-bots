@@ -28,6 +28,16 @@ const dayLabel = (date) => {
   if (same(date, yesterday)) return tr(`어제 · ${name}`, `Yesterday · ${name}`);
   return name;
 };
+// Orca's turn clock: 45s, 2m 5s, 1h 3m 5s.
+const turnClock = (ms) => {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes}m ${total % 60}s`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${total % 60}s`;
+};
+// Within this many px of the end the view counts as at the end (Orca NATIVE_CHAT_BOTTOM_THRESHOLD_PX).
+const END_PX = 48;
 const elapsed = (ms) => `${Math.floor(ms / 60000)}:${pad(Math.floor((ms % 60000) / 1000))}`;
 
 // botsagent gives messages as {id, role, text, tools: [{name, detail}], at: ms}; the rows want names and details apart.
@@ -62,14 +72,29 @@ export default class BotChat extends View {
     this.error = "";
     this.asking = "";
     this.openTools = new Set();
+    this.hovered = null;         // id of the message row under the pointer
+    this.away = false;           // scrolled more than END_PX above the end
+    this.lastIndex = 0;          // index of the last scroll child, for Jump to latest
+    this.loaded = false;
+    this.loadFailed = false;
+    this.soul = null;            // first paragraph of the bot's SOUL.md; "" when there is none
+    this.recall = -1;            // which earlier prompt ↑ is showing, counted from the newest; -1 is none
+    this.recalled = "";
     this.scroll = ScrollHandle.new();
     this.input = TextareaState.new({ placeholder: tr(`${this.bot} 에게 메시지 보내기 (Shift+Enter 줄바꿈)`, `Message ${this.bot} (Shift+Enter for a new line)`) });
     this.input.set_auto_grow(2, 8);
     this.input.on("submit", (e, cx) => { if (!e.shift) this.send(cx); });
+    // The send button turns into stop when the draft is empty, so rerender only when emptiness flips.
+    this.draftEmpty = true;
+    this.input.on("change", (_e, cx) => {
+      const empty = !this.input.value().trim();
+      if (empty !== this.draftEmpty) { this.draftEmpty = empty; cx.notify(); }
+    });
     if (checking()) return;
     // Read as soon as the session folder changes. Before the first chat (no folder yet) or if watching stops, the 2 s check below covers it.
     cx.spawn(async (cx) => {
       await this.load();
+      this.loaded = true;
       this.scrollTo = "end";
       await this.facts();
       cx.notify();
@@ -86,7 +111,31 @@ export default class BotChat extends View {
       if (status === "working" || status === "blocked" || Date.now() - (this.loadedAt ?? 0) > 30_000) await this.refresh(cx, true);
       if (this.pendingRestart && this.status() !== "working") await this.applyModel(cx);
     }));
+    // Scrolling does not notify; poll the position (no process calls) so Jump to latest appears and goes away.
+    cx.timer.every(250, (cx) => {
+      const away = !this.nearEnd();
+      if (away !== this.away) { this.away = away; cx.notify(); }
+    });
     cx.spawn(async (cx) => { await this.loadConfig(); cx.notify(); });
+    cx.spawn(async (cx) => { this.soul = await this.readSoul(); cx.notify(); });
+  }
+
+  nearEnd() {
+    const offset = this.scroll.offset();
+    return offset.y + this.scroll.viewport_size().height >= this.scroll.content_size().height - END_PX;
+  }
+
+  // The first paragraph of SOUL.md without headings; Orca greets with it on an empty chat.
+  async readSoul() {
+    const r = await exec("/bin/cat", [`${home()}/.herdr-bots/${this.bot}/SOUL.md`]).catch(() => null);
+    if (!r || r.code !== 0) return "";
+    const paragraph = [];
+    for (const raw of r.stdout.split("\n")) {
+      const line = raw.trim();
+      if (line.startsWith("#") || !line) { if (paragraph.length) break; continue; }
+      paragraph.push(line);
+    }
+    return paragraph.join(" ");
   }
 
   async refresh(cx, withFacts) {
@@ -110,28 +159,44 @@ export default class BotChat extends View {
   async load() {
     this.loadedAt = Date.now();
     // The current conversation (no view) is the 1:1 session, room sessions excluded; botsagent picks it.
-    const r = await exec(BOTSAGENT(home()), ["transcript", this.bot, this.view ?? ""]);
-    if (r.code !== 0) return false;
-    const read = JSON.parse(r.stdout);
+    let read;
+    try {
+      const r = await exec(BOTSAGENT(home()), ["transcript", this.bot, this.view ?? ""]);
+      if (r.code !== 0) throw new Error(r.stderr);
+      read = JSON.parse(r.stdout);
+    } catch {
+      const changed = !this.loadFailed;
+      this.loadFailed = true;
+      return changed;
+    }
+    const recovered = this.loadFailed;
+    this.loadFailed = false;
     this.dir = read.dir;
     const { stamp, born } = read;
     // After New chat, stay empty until a newer transcript shows up.
     const waitingNew = this.clearedAt && born < this.clearedAt - 2000;
     const key = waitingNew ? "new" : `${this.view}:${stamp}`;
-    if (!stamp || key === this.mtime) return false;
+    if (!stamp || key === this.mtime) return recovered;
     this.mtime = key;
     if (!waitingNew) this.clearedAt = 0;
     const parsed = waitingNew ? [] : read.messages.map(toMessage);
     // Reuse unchanged message objects so their Markdown is not redrawn.
     const before = new Map(this.messages.map((m) => [m.id, m]));
     const same = (a, b) => a && a.text === b.text && (a.tools?.length ?? 0) === (b.tools?.length ?? 0);
-    const added = parsed.filter((m) => !before.has(m.id));
+    // Only messages after the last one already shown are new: the transcript is read as a tail, so as it grows the first
+    // turn is cut mid-way and comes back under another id, which would scroll the window to the top.
+    const follow = this.nearEnd();
+    const lastKnown = parsed.findLastIndex((m) => before.has(m.id));
+    const added = parsed.slice(lastKnown + 1);
     this.messages = parsed.map((m) => (same(before.get(m.id), m) ? before.get(m.id) : m));
     this.pending = this.pending.filter((p) => !parsed.some((m) => m.role === "user" && m.text.trim() === p.text && m.at && m.at.getTime() >= p.at.getTime() - 10_000));
-    // A new bot reply scrolls to its start; only my new message scrolls to the end.
-    const reply = added.find((m) => m.role === "assistant");
-    if (reply) this.scrollTo = reply.id;
-    else if (added.length) this.scrollTo = "end";
+    // Follow only a reader who is at the end (Orca use-bot-transcript-follow); one who scrolled up keeps their place.
+    // A new bot reply scrolls to its start; my own sent message always scrolls (see send()).
+    if (follow) {
+      const reply = added.find((m) => m.role === "assistant");
+      if (reply) this.scrollTo = reply.id;
+      else if (added.length) this.scrollTo = "end";
+    }
     return true;
   }
 
@@ -236,6 +301,8 @@ export default class BotChat extends View {
     const message = { id: `pending-${Date.now()}`, role: "user", text, at: new Date(), pending: true };
     this.pending.push(message);
     this.input.set_value("");
+    this.recall = -1;
+    this.draftEmpty = true;
     this.error = "";
     this.scrollTo = message.id;
     this.fastUntil = Date.now() + 60_000;
@@ -309,51 +376,126 @@ export default class BotChat extends View {
     hc(["interrupt", this.term]).catch(() => {});
   }
 
+  // Prompts I sent, newest last, without neighbouring repeats.
+  prompts() {
+    const texts = [...this.messages, ...this.pending].filter((m) => m.role === "user" && m.text.trim()).map((m) => m.text.trim());
+    return texts.filter((text, i) => text !== texts[i - 1]);
+  }
+
+  // Orca composer keys: Esc stops a working turn; ↑/↓ on an empty (or just recalled) draft step through earlier prompts.
+  composerKey(e, cx) {
+    if (e.key === "escape" && this.status() === "working") { this.stop(); cx.stop_propagation(); return; }
+    if ((e.key !== "up" && e.key !== "down") || e.modifiers.shift || e.modifiers.alt || e.modifiers.control || e.modifiers.platform) return;
+    const value = this.input.value();
+    if (value && !(this.recall >= 0 && value === this.recalled)) return;
+    const prompts = this.prompts();
+    const next = this.recall + (e.key === "up" ? 1 : -1);
+    if (next >= prompts.length || (next < 0 && this.recall < 0)) return;
+    this.recall = next;
+    this.recalled = next < 0 ? "" : prompts[prompts.length - 1 - next];
+    this.input.set_value(this.recalled);
+    cx.stop_propagation();
+  }
+
   // Display order with date dividers between messages.
   rows() {
     const rows = [];
     let day = "";
-    for (const m of [...this.messages, ...this.pending]) {
+    const all = [...this.messages, ...this.pending];
+    const status = this.status();
+    // "Worked for": from my message to the last record of the reply, once the turn is over (a later message of mine, or the bot is idle).
+    const summary = (user, last, over) => over && user?.at && last?.at && last.at > user.at
+      ? { summary: tr(`${turnClock(last.at - user.at)} 동안 작업함`, `Worked for ${turnClock(last.at - user.at)}`), id: `turn-${last.id}` } : null;
+    let user = null;
+    let last = null;
+    for (const m of all) {
+      if (m.role === "user") {
+        const done = summary(user, last, true);
+        if (done) rows.push(done);
+        user = m;
+        last = null;
+      } else if (m.role === "assistant") last = m;
       const label = m.at ? dayLabel(m.at) : "";
       if (label && label !== day) { rows.push({ divider: label }); day = label; }
       rows.push(m);
     }
+    const tail = summary(user, last, status !== "working" && status !== "blocked");
+    if (tail) rows.push(tail);
     return rows;
   }
 
+  // Hover reveals the row's controls (Orca shows copy and time only under the pointer). Opacity keeps the row height still.
+  hoverRow(id) {
+    return (hovered, cx) => {
+      if (hovered) this.hovered = id;
+      else if (this.hovered === id) this.hovered = null;
+      cx.notify();
+    };
+  }
+
+  copyButton(m, t, shown) {
+    const copied = this.copied === m.id;
+    return div().id(`copy-${m.id}`).px(6).py(1).rounded(4).text_size(11.5).cursor_pointer().opacity(shown || copied ? 1 : 0)
+      .text_color(copied ? t.done : t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => { cx.write_to_clipboard(m.text); this.copied = m.id; cx.notify(); cx.timer.after(1500, (cx) => { this.copied = null; cx.notify(); }); })
+      .child(copied ? tr("복사됨", "Copied") : tr("복사", "Copy"));
+  }
+
   userRow(m, t) {
-    const meta = m.failed ?? [m.at ? clock(m.at) : "", m.source === "schedule" ? tr("일정 실행", "scheduled") : m.source, m.note || (m.pending ? tr("보내는 중", "sending") : "")].filter(Boolean).join(" · ");
-    return v_flex().w_full().items_end().gap(4)
+    const hovered = this.hovered === m.id;
+    const state = m.failed ?? (m.note || (m.pending ? tr("보내는 중", "sending") : ""));
+    const meta = m.failed ?? [m.at ? clock(m.at) : "", m.source === "schedule" ? tr("일정 실행", "scheduled") : m.source, state].filter(Boolean).join(" · ");
+    // Sending and failure stay visible; the rest shows on hover.
+    const alwaysShown = Boolean(state);
+    return v_flex().id(`row-${m.id}`).w_full().items_end().gap(4).on_hover(this.hoverRow(m.id))
       .child(div().max_w("80%").px(14).py(10).rounded(18).bg(t.selected).text_color(t.foreground).when(m.pending, (el) => el.opacity(0.7))
         .child(TextView.markdown(`m-${m.id}`, m.text)))
-      .when(Boolean(meta), (el) => el.child(div().text_size(11).text_color(m.failed ? t.blocked : t.dim).child(meta)));
+      .child(h_flex().gap(6).items_center().h(20)
+        .when(!m.pending, (el) => el.child(this.copyButton(m, t, hovered)))
+        .child(div().text_size(11).text_color(m.failed ? t.blocked : t.dim).opacity(hovered || alwaysShown ? 1 : 0).child(meta)));
   }
 
   botRow(m, t) {
     const open = this.openTools.has(m.id);
+    const hovered = this.hovered === m.id;
     const names = [...new Set(m.tools)];
     const toolChip = h_flex().id(`tools-${m.id}`).gap(6).px(10).py(4).rounded(8).border_1().border_color(t.border)
       .text_size(12).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => { open ? this.openTools.delete(m.id) : this.openTools.add(m.id); cx.notify(); })
       .child(svg(`mods/workspace-chrome/${open ? "chevron-down" : "chevron-right"}.svg`).size(12))
       .child(tr(`도구 ${m.tools.length}회`, `${m.tools.length} tool calls`) + ` · ${names.slice(0, 3).join(", ")}${names.length > 3 ? " …" : ""}`);
-    return h_flex().w_full().items_start().gap(12)
+    return h_flex().id(`row-${m.id}`).w_full().items_start().gap(12).on_hover(this.hoverRow(m.id))
       .child(image(LAMB).size(28).rounded(7).flex_none())
       .child(v_flex().flex_1().min_w(0).gap(6)
         .child(h_flex().gap(6).items_center()
           .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(this.title()))
-          .when(Boolean(m.at), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(clock(m.at))))
+          .when(Boolean(m.at), (el) => el.child(div().text_size(11.5).text_color(t.dim).opacity(hovered ? 1 : 0).child(clock(m.at))))
           .child(div().flex_1())
-          .when(Boolean(m.text), (el) => el.child(div().id(`copy-${m.id}`).px(6).py(1).rounded(4).text_size(11.5).cursor_pointer()
-            .text_color(this.copied === m.id ? t.done : t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => { cx.write_to_clipboard(m.text); this.copied = m.id; cx.notify(); cx.timer.after(1500, (cx) => { this.copied = null; cx.notify(); }); })
-            .child(this.copied === m.id ? tr("복사됨", "Copied") : tr("복사", "Copy")))))
+          .when(Boolean(m.text), (el) => el.child(this.copyButton(m, t, hovered))))
         .when(m.tools.length > 0, (el) => el.child(h_flex().child(toolChip)))
         .when(open, (el) => el.child(v_flex().gap(3).pl(4).children((m.details ?? []).map((d, i) =>
           h_flex().id(`tool-${m.id}-${i}`).gap(8).text_size(12)
             .child(div().flex_none().text_color(t.muted).child(d.name))
             .child(div().min_w(0).truncate().text_color(t.dim).child(d.detail))))))
         .when(Boolean(m.text), (el) => el.child(div().text_color(t.foreground).child(TextView.markdown(`m-${m.id}`, m.text)))));
+  }
+
+  // Orca's empty chat: the bot's picture, its name and the first paragraph of its SOUL.md.
+  emptyState(t, terminal) {
+    const greeting = this.soul || tr(`${this.title()} 에게 무엇이든 물어보세요. 대화를 넘어 중요한 것을 기억합니다.`, `Ask ${this.title()} anything. It remembers what matters across chats.`);
+    return v_flex().w_full().items_center().gap(12).py(24)
+      .child(image(LAMB).size(56).rounded(14))
+      .child(div().text_size(16).font_semibold().text_color(t.foreground).child(this.title()))
+      .child(div().max_w(420).text_center().text_color(t.muted).child(greeting))
+      .when(!terminal, (el) => el.child(div().text_size(12).text_color(t.dim).child(tr("봇이 꺼져 있습니다. 사이드바 Bots 에서 눌러 띄우세요.", "The bot is off. Click it in the Bots sidebar to start it."))));
+  }
+
+  errorState(t) {
+    return v_flex().w_full().items_center().gap(8).py(24)
+      .child(div().text_color(t.muted).child(tr("이 대화를 읽지 못했습니다", "Couldn't read this chat")))
+      .child(div().id("retry-load").px(12).py(6).rounded(8).text_size(12.5).cursor_pointer().border_1().border_color(t.border).text_color(t.foreground)
+        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => cx.spawn(async (cx) => { this.mtime = ""; await this.refresh(cx, true); cx.notify(); }))
+        .child(tr("다시 시도", "Try again")));
   }
 
   statusRows(status, t) {
@@ -426,12 +568,19 @@ export default class BotChat extends View {
     const ordered = this.rows();
     const items = ordered.map((r) => line(r.divider
       ? h_flex().w_full().justify_center().child(div().text_size(11.5).text_color(t.dim).child(r.divider))
+      : r.summary ? div().text_size(12).text_color(t.dim).child(r.summary)
       : r.role === "user" ? this.userRow(r, t) : this.botRow(r, t)));
     const status_ = this.statusRows(status, t).map((row) => line(row));
-    if (this.messages.length === 0 && this.pending.length === 0) items.push(line(div().text_color(t.dim).child(terminal ? tr("아직 대화가 없습니다. 아래에서 말을 걸어 보세요.", "No messages yet. Say something below.") : tr("봇이 꺼져 있습니다. 사이드바 Bots 에서 눌러 띄우세요.", "The bot is off. Click it in the Bots sidebar to start it."))));
+    if (this.messages.length === 0 && this.pending.length === 0) {
+      items.push(line(this.loadFailed ? this.errorState(t)
+        : !this.loaded ? div().py(24).text_color(t.dim).child(tr("대화를 불러오는 중…", "Loading chat…"))
+        : this.emptyState(t, terminal)));
+    }
     const children = [line(div(), 15, 0), ...items, ...status_, line(div(), 0, 15)];
+    this.lastIndex = children.length - 1;
+    this.away = !this.nearEnd();
     if (this.scrollTo) {
-      const at = this.scrollTo === "end" ? children.length - 1 : ordered.findIndex((r) => r.id === this.scrollTo) + 1;
+      const at = this.scrollTo === "end" ? this.lastIndex : ordered.findIndex((r) => r.id === this.scrollTo) + 1;
       if (at > 0) this.scroll.scroll_to_item(at);
       this.scrollTo = null;
     }
@@ -464,18 +613,24 @@ export default class BotChat extends View {
           .child(windowButton("close", "✕", () => closeOverlay(props().overlay)))))
       .when(!minimized && this.showModel, (body) => body.child(this.modelPanel(t, keep)))
       .when(!minimized && this.showSessions, (body) => body.child(this.sessionList(t, keep)))
-      .when(!minimized && !this.showSessions, (body) => body.child(v_flex().id("chat").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).on_mouse_down("left", keep)
-        .children(children)))
+      .when(!minimized && !this.showSessions, (body) => body.child(div().relative().flex_1().min_h(0)
+        .child(v_flex().id("chat").size_full().overflow_y_scrollbar().track_scroll(this.scroll).on_mouse_down("left", keep).children(children))
+        .when(this.away, (el) => el.child(div().id("jump-latest").absolute().bottom(12).left("50%").ml(-16).size(32).rounded(16)
+          .flex().items_center().justify_center().cursor_pointer().bg(t.surface).border_1().border_color(t.border).text_color(t.foreground)
+          .hover((s) => s.bg(t.hover)).tooltip(tr("최신으로 이동", "Jump to latest")).on_mouse_down("left", keep)
+          .on_click(() => this.scroll.scroll_to_item(this.lastIndex)).child("↓")))))
       .when(!minimized && !this.showSessions && Boolean(this.view), (body) => body.child(this.pastBanner(t, keep)))
       .when(!minimized && !this.showSessions && !this.view, (body) => body.child(h_flex().flex_none().w_full().justify_center().px(20).pb(18).pt(6).on_mouse_down("left", keep)
         .child(v_flex().w_full().max_w(COLUMN).gap(6)
           .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.error)))
           .child(v_flex().w_full().px(14).pt(10).pb(10).gap(8).rounded(16).border_1().border_color(t.border).bg(t.surface)
+            .on_key_down((e, cx) => this.composerKey(e, cx))
             .child(Textarea.new(this.input))
             .child(h_flex().items_center().gap(8)
               .child(div().text_size(12).text_color(t.dim).child(working ? tr("작업 중에도 보내면 이 턴이 끝난 뒤 이어서 처리합니다", "Messages sent now run after this turn") : tr("Enter 보내기", "Enter to send")))
               .child(div().flex_1())
-              .when(working, (el) => el.child(round("stop", div().size(10).rounded(2).bg(t.foreground), () => this.stop(), false)))
-              .child(round("send", "↑", (_e, cx) => this.send(cx), true)))))));
+              .child(working && this.draftEmpty
+                ? round("stop", div().size(10).rounded(2).bg(t.foreground), () => this.stop(), false).tooltip(tr("중지", "Stop the agent"))
+                : round("send", "↑", (_e, cx) => this.send(cx), true)))))));
   }
 }

@@ -11,12 +11,16 @@ knows (see [Agents](#agents)). Inspired by Orca Bots, built only from Herdr's mo
 
 ## What you get
 
-- **Bots sidebar** under Spaces: each bot with its lamb icon, color, status (working, needs you, idle, off) and next
-  schedule. Click to open its chat; right-click to rename or remove it (removed bots move to `~/.herdr-bots/.trash`).
+- **Bots sidebar** under Spaces: each bot with its lamb icon, color, status (working, needs you, idle, off), how long
+  ago it was active, and one line of what matters most: needs you, what it is doing, its last reply, its next
+  schedule. Sort by activity, recent, name or by hand; search by name; double-click to rename. Click to open its chat;
+  right-click to rename or remove it (removed bots move to `~/.herdr-bots/.trash`).
 - **Bot chat window**: a floating window (no tab) that renders the bot's agent session as a chat: your
   bubbles on the right, the bot's replies as Markdown, tool calls folded into a chip, a working line with elapsed time,
   a card with a "answer in terminal" button when the agent asks for a permission, past sessions and "new chat". The
-  model chip picks the agent, model and effort.
+  model chip picks the agent, model and effort. It follows new replies only while you are at the end (else a Jump to
+  latest button), shows how long a turn took, greets an empty chat with the bot's `SOUL.md`, and recalls earlier
+  prompts with `↑`/`↓`.
 - **Rooms**: `+` creates a room at once and opens it with the bot picker; name it later by clicking its title or from
   the right-click menu, which also has "Leave room" (its history is kept). The member panel sets the host and removes
   bots. Several bots in one chat. A message goes to the bots you `@mention` (or the first member, the room
@@ -28,7 +32,8 @@ knows (see [Agents](#agents)). Inspired by Orca Bots, built only from Herdr's mo
 - **Rooms that behave**: each member gets a room-only agent session (idle ones stop after 30 minutes), wakes with what
   was said since its last reply as quoted data, ignores `@names` inside code, quotes and history, and stops after 3
   rounds or 10 bot replies per message (Continue up to 5 times). A bot mentioning the bot that called it does not wake
-  it again. `@user` raises a "needs you" mark and a notification; rooms show unread counts and a Stop button.
+  it again. `@user` raises a "needs you" mark and a notification; rooms show unread counts, a Stop button for the
+  room and one per working member, and `@everyone` wakes all members.
 - **Direct messages between bots**: a bot runs `herdr-bot dm <bot> "<text>"`; the answer comes back as a notify-only
   reply, at most 4 hops per exchange.
 - **Schedules**: `herdr-bot schedule` registers a launchd job that sends the bot a prompt at a set time.

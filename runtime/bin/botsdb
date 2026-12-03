@@ -3,7 +3,7 @@
 
 Values are always bound as SQL parameters (user text is never read as SQL). Output is one JSON value on stdout.
 
-  botsdb bots                         bots [{id,title,color}]
+  botsdb bots                         bots [{id,title,color,created,...}]
   botsdb bot-add <id>                 add a bot row (no-op if it exists)
   botsdb set-title <id> <title>       display name (an empty string goes back to the id)
   botsdb bot-config <id>              {provider, model, effort} (defaults when unset)
@@ -60,6 +60,14 @@ create table if not exists sessions (
   title text,
   last_at real not null,
   primary key (bot, session_id)
+);
+-- The newest assistant text of a bot's 1:1 session, kept per transcript mtime so botsagent activity rereads only what changed.
+create table if not exists activity (
+  bot text primary key,
+  path text not null,
+  mtime real not null,
+  at integer,
+  text text not null
 );
 create table if not exists rooms (
   id text primary key,
@@ -132,8 +140,9 @@ def bots(db):
         db.execute("insert or ignore into bots (id, created_at) values (?, ?)", (bot, now()))
     db.commit()
     ids = bot_ids()
-    rows = {r["id"]: r for r in db.execute("select id, title, model, effort, provider from bots")}
+    rows = {r["id"]: r for r in db.execute("select id, title, model, effort, provider, created_at from bots")}
     return [{"id": b, "title": (rows[b]["title"] or b) if b in rows else b, "color": OKABE[i % len(OKABE)],
+             "created": rows[b]["created_at"] if b in rows else None,
              "provider": (rows[b]["provider"] if b in rows else None) or DEFAULT_PROVIDER,
              "model": (rows[b]["model"] if b in rows else None) or DEFAULT_MODEL,
              "effort": (rows[b]["effort"] if b in rows else None) or DEFAULT_EFFORT} for i, b in enumerate(ids)]
@@ -312,7 +321,7 @@ def main(argv):
         out({"ok": True})
     elif cmd == "bot-remove":
         bot = args[0]
-        for sql in ("delete from bots where id = ?", "delete from room_members where bot = ?", "delete from sessions where bot = ?",
+        for sql in ("delete from bots where id = ?", "delete from room_members where bot = ?", "delete from sessions where bot = ?", "delete from activity where bot = ?",
                     "delete from dms where from_bot = ? or to_bot = ?"):
             db.execute(sql, (bot, bot) if sql.count("?") == 2 else (bot,))
         db.commit()

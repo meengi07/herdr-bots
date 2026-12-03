@@ -8,6 +8,7 @@
   botsagent transcript <bot> [session]  the session's messages -> {"stamp", "born", "messages": [{id, role, text, tools, at}]}
   botsagent reply <bot> <room|-> <session|-> <marker>   the reply to the message carrying marker -> null | {"text"} | {"silent": true}
   botsagent last-reply <bot>            the last bot text of the 1:1 session
+  botsagent activity                    every bot's last 1:1 reply as one line -> {bot: {at (ms), text}}, reread only when its transcript changed
   botsagent watch-dirs                  folders where the bots' conversations change
   botsagent use <bot> <provider>        switch the bot to that agent with its default model and effort
 """
@@ -766,11 +767,44 @@ def conversation_since(bot, since_s):
     return entries
 
 
+def last_assistant(provider, path):
+    return next((m for m in reversed(provider.parse(path, 200)) if m["role"] == "assistant" and m["text"]), None)
+
+
 def last_text(provider, path):
-    for m in reversed(provider.parse(path, 200)):
-        if m["role"] == "assistant" and m["text"]:
-            return (m.get("final") or m["text"]).strip()
-    return ""
+    m = last_assistant(provider, path)
+    return (m.get("final") or m["text"]).strip() if m else ""
+
+
+def activity_line(text):
+    """One line for a sidebar row: links shown as their text, Markdown marks and list bullets out."""
+    return one_line(re.sub(r"[`*#>]|^\s*[-•]\s+", "", re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text), flags=re.M), 160)
+
+
+def activities(db):
+    cached = {r["bot"]: r for r in db.execute("select bot, path, mtime, at, text from activity")}
+    result = {}
+    for bot in botsdb.bot_ids():
+        try:
+            provider, files = chat_files(db, bot)
+        except (OSError, ValueError):
+            continue
+        if not files:
+            result[bot] = {"at": None, "text": ""}
+            continue
+        path = files[0][1]
+        mtime = provider.mtime(path)
+        row = cached.get(bot)
+        if row and row["path"] == path and row["mtime"] == mtime:
+            result[bot] = {"at": row["at"], "text": row["text"]}
+            continue
+        m = last_assistant(provider, path)
+        result[bot] = {"at": (m["at"] or int(mtime * 1000)) if m else None, "text": activity_line(m.get("final") or m["text"]) if m else ""}
+        db.execute("insert into activity (bot, path, mtime, at, text) values (?, ?, ?, ?, ?) "
+                   "on conflict (bot) do update set path = excluded.path, mtime = excluded.mtime, at = excluded.at, text = excluded.text",
+                   (bot, path, mtime, result[bot]["at"], result[bot]["text"]))
+    db.commit()
+    return result
 
 
 def reply(db, bot, room, session, marker):
@@ -845,6 +879,8 @@ def main(argv):
     elif cmd == "last-reply":
         provider, files = chat_files(db, argv[2])
         print(json.dumps({"text": last_text(provider, files[0][1]) if files else ""}, ensure_ascii=False))
+    elif cmd == "activity":
+        print(json.dumps(activities(db), ensure_ascii=False))
     elif cmd == "use":
         provider = PROVIDERS.get(argv[3])
         if not provider:
